@@ -8,11 +8,12 @@ ENV["GKSwstype"] = "100"
 using SparseArrays
 using LinearAlgebra
 using SuiteSparse
-using ProfileView
+# using ProfileView
 
 include("utils.jl");                             using .utils
 include("initial_condition.jl");                 using .ic
 include("boundary_condition/bc.jl");             using .bc
+include("convection.jl");                        using .convection
 include("time_discretization/bdf2.jl");          using .bdf2
 include("time_discretization/first_order.jl");   using .first_order
 include("pressure_solver/simple.jl");            using .simple
@@ -32,18 +33,18 @@ end
 
 function main()
     # Set simulation parameters
-    h = 0.02
-    Lx, Ly = 22, 4.1
+    h = 0.05
+    Lx, Ly = 12, 4.1
     Nx, Ny = round(Int, Lx / h), round(Int, Ly / h)
 
     U_max   = 5
-    total_time = 2.0
+    total_time = 20.0
 
     cylinder_obj = (4, 2, 0.5)  # (x_center, y_center, radius)
 
-    Re = 200  # Reynolds number
-    nu = U_max * cylinder_obj[3] / Re  
-    nu = 0.1 
+    D  = 2 * cylinder_obj[3]   # cylinder diameter
+    nu = 0.015
+    Re = U_max * D / nu        # Reynolds number based on diameter
 
     println("Reynolds number: ", Re)
     println("Viscosity: ", nu)
@@ -51,7 +52,7 @@ function main()
     horizontal_velocity = horizontal_velocity_profile(Ny, U_max)
     grid, u, v, p, u_star, v_star, cylinder_lagrangian = initial_condition(Nx, Ny, horizontal_velocity, cylinder_obj; domain_size=(Lx, Ly))
     dt = calculate_stable_dt(u, v, grid; CFL=0.5)
-    dt = 0.0025
+    dt = 0.001     # 3rd-order explicit convection needs Courant (|u|+|v|) dt/h <~ 0.35; peak |u|+|v| ~ 16 in the wake
     println("Time step: ", dt)
 
     orbit_radius = 0.0 #1.0
@@ -60,7 +61,7 @@ function main()
     # Define common operators
     n_u = Ny * (Nx + 1)
     n_v = (Ny + 1) * Nx
-    ops = utils.build_operators(Nx, Ny, grid.h)
+    ops = utils.build_operators(Nx, Ny, grid.h; convection=:quick)    # :quick (WaterLily), :upwind3, :upwind1
 
     A_u = sparse(I, n_u, n_u) - (2dt / 3) * nu * ops.L_u    # Second order backward differentiation formula (BDF2) for time discretization
     A_v = sparse(I, n_v, n_v) - (2dt / 3) * nu * ops.L_v
@@ -77,9 +78,21 @@ function main()
     # Lagrangian forces
     F = zeros(length(cylinder_lagrangian.X), 2)  # (Fx, Fy) for each marker
 
-    plot_every =  round(Int, 0.1 / dt) # Plot every 0.1 seconds
+    plot_every =  round(Int, 0.005 / dt) # Plot every 0.1 seconds
 
-    @profview while t < total_time
+    # Pressure cells just upstream / downstream of the cylinder on its centerline
+    xc, yc, R = cylinder_obj
+    i_front = argmin(abs.(grid.x_p .- (xc - R - grid.h)))
+    i_rear  = argmin(abs.(grid.x_p .- (xc + R + grid.h)))
+    j_mid   = argmin(abs.(grid.y_p .- yc))
+
+    # Static IB
+    vx, vy = circular_orbit_velocity(orbit_radius, omega, 0, t)
+    move_cylinder!(cylinder_lagrangian, vx, vy, dt)
+    Iu, Ru, Iv, Rv = ib_operators(cylinder_lagrangian, grid)
+    ib_schur = ib_setup(ops, Iu, Ru, Iv, Rv; P_L=:vcycle)
+    
+    while t < total_time
 
         if step % plot_every == 0
             # plot_streamlines(u, v, grid, step, t, cylinder_lagrangian)
@@ -90,11 +103,12 @@ function main()
             save_vti(u, v, p, grid, step, t, cylinder_lagrangian)
             println("Progress: ", round(t / total_time * 100, digits=2), "%")
         end
-
-        vx, vy = circular_orbit_velocity(orbit_radius, omega, 0, t)
-        move_cylinder!(cylinder_lagrangian, vx, vy, dt)
-        Iu, Ru, Iv, Rv = ib_operators(cylinder_lagrangian, grid)
-        ib_schur = ib_setup(ops, Iu, Ru, Iv, Rv)
+        
+        # # Dynamic IB
+        # vx, vy = circular_orbit_velocity(orbit_radius, omega, 0, t)
+        # move_cylinder!(cylinder_lagrangian, vx, vy, dt)
+        # Iu, Ru, Iv, Rv = ib_operators(cylinder_lagrangian, grid)
+        # ib_schur = ib_setup(ops, Iu, Ru, Iv, Rv)
 
         if step == 0
             u_star, v_star = first_order.intermediate_velocity(u, v, p, ops, Nx, Ny, dt,
@@ -108,10 +122,15 @@ function main()
         u_prev .= u
         v_prev .= v
 
-        # # Debug
-        print("----- ", maximum(u[2:40, 2:40]), "  ", maximum(v[2:40, 2:40]), "\n")
-        print("P ", minimum(p), "  ", maximum(p), "\n")
-        print("F ", minimum(F), maximum(F), "\n")
+        # Debug diagnostics (pressure level is arbitrary, so report differences only)
+        Fx_body = -grid.h * cylinder_lagrangian.ds * sum(F[:, 1])   # force of fluid on body = -(IB force on fluid)
+        Fy_body = -grid.h * cylinder_lagrangian.ds * sum(F[:, 2])
+        q_inf   = 0.5 * U_max^2 * D                                  # rho = 1
+        dp_fr   = p[i_front, j_mid] - p[i_rear, j_mid]
+        println("----- step ", step, "  t=", round(t, digits=4),
+                "  max u=", maximum(u), "  max |v|=", maximum(abs, v))
+        println("P  front-rear=", dp_fr, "  range=", maximum(p) - minimum(p))
+        println("F  drag=", Fx_body, "  lift=", Fy_body, "  Cd=", Fx_body / q_inf, "  Cl=", Fy_body / q_inf)
 
         u, v, delta_p, delta_Fx, delta_Fy = simple.simple_step(ib_schur, ops, Iu, Ru, Iv, Rv, u_star, v_star, dt; u_body=vx, v_body=vy)
         apply_vel_derichlet!(u, v, horizontal_velocity)

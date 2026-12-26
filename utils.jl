@@ -27,16 +27,27 @@ module utils
         Dx_v_b::SparseMatrixCSC{Float64, Int}
         Dy_v_f::SparseMatrixCSC{Float64, Int}
         Dy_v_b::SparseMatrixCSC{Float64, Int}
+        h::Float64
+        conv_scheme::Symbol                    # :quick, :upwind3 or :upwind1, see convection.jl
     end
 
-    function build_operators(Nx, Ny, dh)
+    function build_operators(Nx, Ny, dh; convection::Symbol=:quick)
         D1(n, h) = spdiagm(-1 => fill(-1/(2h), n-1), 1 => fill(1/(2h), n-1))
         L1(n, h) = spdiagm(-1 => fill(1/h^2, n-1), 0 => fill(-2/h^2, n), 1 => fill(1/h^2, n-1))
         A1(n)    = spdiagm(0 => fill(0.5, n), 1 => fill(0.5, n-1))
 
+        # No-slip walls at y=0 and y=Ly sit half a cell outside the first/last u rows.
+        # Ghost value u_ghost = -u_wall_row gives u=0 on the wall -> diagonal -3/h^2.
+        function L1_wall(n, h)
+            L = L1(n, h)
+            L[1, 1] = -3/h^2
+            L[n, n] = -3/h^2
+            return L
+        end
+
         Dx_u = kron(I(Ny),      D1(Nx+1, dh))
         Dy_u = kron(D1(Ny, dh), I(Nx+1))
-        L_u  = kron(I(Ny),      L1(Nx+1, dh)) + kron(L1(Ny,    dh), I(Nx+1))
+        L_u  = kron(I(Ny),      L1(Nx+1, dh)) + kron(L1_wall(Ny, dh), I(Nx+1))
 
         Dx_v = kron(I(Ny+1),      D1(Nx, dh))
         Dy_v = kron(D1(Ny+1, dh), I(Nx))
@@ -47,9 +58,34 @@ module utils
         interp_u2v = kron(spdiagm(0 => fill(0.5, Ny), -1 => fill(0.5, Ny))[1:Ny+1, 1:Ny],
                           A1(Nx+1)[1:Nx, 1:Nx+1])
 
-        # Upwind
-        Dfwd(n, h)  = spdiagm(0 => fill(-1/h, n),  1 => fill(1/h, n-1))  
-        Dback(n, h) = spdiagm(0 => fill( 1/h, n), -1 => fill(-1/h, n-1)) 
+        # Upwind derivatives. Dback is used where the advecting velocity is > 0, Dfwd where < 0.
+        # upwind_order = 1: first-order upwind (numerical viscosity ~ |U| h / 2, smears vortices).
+        # upwind_order = 3: third-order upwind-biased
+        #     Dback: (u_{i-2} - 6u_{i-1} + 3u_i + 2u_{i+1}) / 6h
+        #     Dfwd : (-2u_{i-1} - 3u_i + 6u_{i+1} - u_{i+2}) / 6h
+        #   whose leading error is a small 4th-derivative dissipation (~ |U| h^3 / 12).
+        #   Rows whose stencil would leave the array fall back to first order.
+        Dfwd1(n, h)  = spdiagm(0 => fill(-1/h, n),  1 => fill(1/h, n-1))
+        Dback1(n, h) = spdiagm(0 => fill( 1/h, n), -1 => fill(-1/h, n-1))
+
+        function Dback3(n, h)
+            D = Dback1(n, h)
+            for i in 3:n-1
+                D[i, i-2] =  1/(6h); D[i, i-1] = -6/(6h); D[i, i] = 3/(6h); D[i, i+1] = 2/(6h)
+            end
+            return dropzeros(D)
+        end
+        function Dfwd3(n, h)
+            D = Dfwd1(n, h)
+            for i in 2:n-2
+                D[i, i-1] = -2/(6h); D[i, i] = -3/(6h); D[i, i+1] = 6/(6h); D[i, i+2] = -1/(6h)
+            end
+            return dropzeros(D)
+        end
+
+        convection in (:quick, :upwind3, :upwind1) || error("convection must be :quick, :upwind3 or :upwind1")
+        Dfwd  = convection === :upwind1 ? Dfwd1  : Dfwd3
+        Dback = convection === :upwind1 ? Dback1 : Dback3
 
         Dx_u_f = kron(I(Ny),        Dfwd(Nx+1, dh));  Dx_u_b = kron(I(Ny),         Dback(Nx+1, dh))
         Dy_u_f = kron(Dfwd(Ny, dh), I(Nx+1));         Dy_u_b = kron(Dback(Ny, dh), I(Nx+1))
@@ -86,7 +122,8 @@ module utils
                          interp_v2u, interp_u2v,
                          GRAD_X, GRAD_Y, DIV_X, DIV_Y, DIV_X_bc, L_p, Lp_factorized,
                          Dx_u_f, Dx_u_b, Dy_u_f, Dy_u_b,
-                         Dx_v_f, Dx_v_b, Dy_v_f, Dy_v_b)
+                         Dx_v_f, Dx_v_b, Dy_v_f, Dy_v_b,
+                         dh, convection)
     end
 
 

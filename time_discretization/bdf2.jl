@@ -1,33 +1,23 @@
 module bdf2
 
+    using ..convection
     export intermediate_velocity
 
-
-    # BDF2:
+    # BDF2 with second-order extrapolated (explicit) convection, a.k.a. SBDF2:
     #   (I - (2dt/3)*nu*L) * u* = (4/3)u^n - (1/3)u^{n-1}
-    #                             - (2dt/3)*[conv(u^n) + grad(p^n)]
+    #                             - (2dt/3)*[2conv(u^n) - conv(u^{n-1}) + grad(p^n) - R F]
+    # Using conv(u^n) alone (as before) makes the convective term only first-order in time.
     function intermediate_velocity(u, u_prev, v, v_prev, p, ops, Nx, Ny, dt, F_u, F_v, F, Ru, Rv)
         u_vec      = u[:]
         u_prev_vec = u_prev[:]
         v_vec      = v[:]
         v_prev_vec = v_prev[:]
         p_vec      = p[:]
-        
-        # # Central differences for convective terms
-        # v_on_u = ops.INTERP_V2U * v_vec
-        # conv_u = u_vec .* (ops.Dx_u * u_vec) + v_on_u .* (ops.Dy_u * u_vec)
 
-        # u_on_v = ops.INTERP_U2V * u_vec
-        # conv_v = u_on_v .* (ops.Dx_v * v_vec) + v_vec .* (ops.Dy_v * v_vec)
-
-        # upwind differences for convective terms
-        v_on_u = ops.INTERP_V2U * v_vec
-        conv_u = max.(u_vec, 0) .* (ops.Dx_u_b * u_vec) .+ min.(u_vec, 0) .* (ops.Dx_u_f * u_vec) .+
-                max.(v_on_u, 0) .* (ops.Dy_u_b * u_vec) .+ min.(v_on_u, 0) .* (ops.Dy_u_f * u_vec)
-
-        u_on_v = ops.INTERP_U2V * u_vec
-        conv_v = max.(u_on_v, 0) .* (ops.Dx_v_b * v_vec) .+ min.(u_on_v, 0) .* (ops.Dx_v_f * v_vec) .+
-         max.(v_vec, 0) .* (ops.Dy_v_b * v_vec) .+ min.(v_vec, 0) .* (ops.Dy_v_f * v_vec)
+        cu_n, cv_n = convective_terms(u, v, ops)
+        cu_m, cv_m = convective_terms(u_prev, v_prev, ops)
+        conv_u = 2 .* cu_n .- cu_m
+        conv_v = 2 .* cv_n .- cv_m
 
         dt2 = 2dt / 3
         rhs_u = (4/3) .* u_vec - (1/3) .* u_prev_vec - dt2 .* (conv_u +  ops.GRAD_X * p_vec - Ru * F[:, 1])

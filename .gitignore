@@ -1,3 +1,5 @@
 *.png
 frames/
-vtk_data/
+vtk_*/
+*.log
+evaluation/
